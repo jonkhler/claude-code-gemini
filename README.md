@@ -37,6 +37,7 @@ The proxy stays up after Claude Code exits. Stop it with `stop`.
 | `DISABLE_PROMPT_CACHING` | `1` | Gemini 4 Neon rejects cache markers. Google still caches repeated prefixes automatically. |
 | `CLAUDE_CODE_EFFORT_LEVEL` | `high` | Gemini rejects the effort levels `xhigh` and `max` |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | `1000000` | Context window of the model |
+| `CLAUDE_CODE_AUTO_MODE_SERVER` | `0` | Gemini does not return Anthropic `safeguard_results`; suppresses the auto-mode notice |
 
 Options (environment variables): `CLAUDE_GEMINI_PORT` (default 4100), `CLAUDE_GEMINI_MODEL`,
 `CLAUDE_GEMINI_EFFORT` (`minimal`, `low`, `medium`, `high`), `CLAUDE_GEMINI_LITELLM_VERSION`.
@@ -46,7 +47,17 @@ Options (environment variables): `CLAUDE_GEMINI_PORT` (default 4100), `CLAUDE_GE
 - The claude.ai connectors (Gmail, Slack and others) are off, because the session uses a gateway login.
 - Claude Code server tools (example: web search) are not tested.
 - The cost that Claude Code shows is not correct. It does not know the Gemini price.
-- The proxy password is a fixed local value. The proxy listens on 127.0.0.1 only.
+- The proxy listens on 127.0.0.1 only and uses a random local key in `.proxy.key` (mode `0600`).
+- Changing `CLAUDE_GEMINI_MODEL` requires stopping the running proxy first (`bin/claude-gemini stop`).
+- Auto mode server checks cannot work on Gemini. Once Anthropic removes the client fallback, use another permission mode (`Shift+Tab`).
+
+## Tests
+
+Run `bash tests/test_claude_gemini.sh` to verify the wrapper script offline.
+
+## License
+
+MIT. See `LICENSE`.
 
 ## Tested
 

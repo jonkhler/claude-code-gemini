@@ -1,3 +1,6 @@
 .env
 .proxy.log
 .proxy.pid
+.proxy.key
+.proxy.model
+.proxy.config.yaml

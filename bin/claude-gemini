@@ -13,10 +13,43 @@ LITELLM_VERSION="${CLAUDE_GEMINI_LITELLM_VERSION:-1.111.0}"
 URL="http://127.0.0.1:${PORT}"
 LOG="$ROOT/.proxy.log"
 PIDFILE="$ROOT/.proxy.pid"
-# Local password between Claude Code and the proxy. The proxy listens on 127.0.0.1 only.
-export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-sk-local-claude-gemini}"
+KEYFILE="$ROOT/.proxy.key"
+MODELFILE="$ROOT/.proxy.model"
+RUNTIME_CONFIG="$ROOT/.proxy.config.yaml"
 
-proxy_up() { curl -s -o /dev/null --max-time 2 "$URL/health/liveliness"; }
+validate_model() {
+  case "$MODEL" in
+    ""|*[!A-Za-z0-9._-]*)
+      echo "error: invalid CLAUDE_GEMINI_MODEL '$MODEL'. Use letters, digits, dots, underscores or hyphens." >&2
+      exit 1
+      ;;
+  esac
+}
+
+ensure_key() {
+  if [ -n "${LITELLM_MASTER_KEY:-}" ]; then
+    export LITELLM_MASTER_KEY
+    return 0
+  fi
+  if [ -f "$KEYFILE" ]; then
+    LITELLM_MASTER_KEY="$(tr -d ' \t\r\n' <"$KEYFILE")"
+    if [ -n "$LITELLM_MASTER_KEY" ]; then
+      export LITELLM_MASTER_KEY
+      return 0
+    fi
+  fi
+  local raw
+  if command -v openssl >/dev/null 2>&1; then
+    raw="$(openssl rand -hex 24)"
+  else
+    raw="$(od -An -tx1 -N 24 /dev/urandom | tr -d ' \n')"
+  fi
+  LITELLM_MASTER_KEY="sk-${raw}"
+  (umask 077; printf '%s\n' "$LITELLM_MASTER_KEY" >"$KEYFILE")
+  export LITELLM_MASTER_KEY
+}
+
+proxy_up() { curl -sf -o /dev/null --max-time 2 "$URL/health/liveliness"; }
 
 proxy_stop() {
   if [ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -24,25 +57,39 @@ proxy_stop() {
   else
     echo "no proxy from this script runs"
   fi
-  rm -f "$PIDFILE"
+  rm -f "$PIDFILE" "$MODELFILE" "$RUNTIME_CONFIG"
+}
+
+build_config() {
+  if [ "$MODEL" = "gemini-4-neon" ]; then
+    printf '%s\n' "$ROOT/litellm_config.yaml"
+    return 0
+  fi
+  sed "s/gemini-4-neon/${MODEL}/g" "$ROOT/litellm_config.yaml" >"$RUNTIME_CONFIG"
+  printf '%s\n' "$RUNTIME_CONFIG"
 }
 
 proxy_start() {
   [ -f "$ROOT/.env" ] || { echo "error: $ROOT/.env is missing. Copy .env.example to .env and set GEMINI_API_KEY." >&2; exit 1; }
   # Read the key line only. Do not execute the file.
-  GEMINI_API_KEY="$(grep -m1 -E '^ *(export +)?GEMINI_API_KEY=' "$ROOT/.env" | sed -e 's/^[^=]*=//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+  GEMINI_API_KEY="$({ grep -m1 -E '^ *(export +)?GEMINI_API_KEY=' "$ROOT/.env" || true; } | tr -d '\r' | sed -e 's/^[^=]*=//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
   [ -n "$GEMINI_API_KEY" ] || { echo "error: GEMINI_API_KEY is empty in $ROOT/.env" >&2; exit 1; }
   export GEMINI_API_KEY
   command -v uvx >/dev/null || { echo "error: uvx is not installed. See https://docs.astral.sh/uv/" >&2; exit 1; }
-  echo "starting LiteLLM proxy on $URL (log: $LOG)" >&2
+  local config_file
+  config_file="$(build_config)"
+  echo "starting LiteLLM proxy on $URL for $MODEL (log: $LOG)" >&2
   nohup uvx --from "litellm[proxy]==${LITELLM_VERSION}" litellm \
-    --config "$ROOT/litellm_config.yaml" --host 127.0.0.1 --port "$PORT" >"$LOG" 2>&1 &
+    --config "$config_file" --host 127.0.0.1 --port "$PORT" >"$LOG" 2>&1 &
   echo $! >"$PIDFILE"
+  printf '%s\n' "$MODEL" >"$MODELFILE"
   for _ in $(seq 1 90); do
     proxy_up && return 0
     kill -0 "$(cat "$PIDFILE")" 2>/dev/null || break
     sleep 1
   done
+  kill "$(cat "$PIDFILE")" 2>/dev/null || true
+  rm -f "$PIDFILE" "$MODELFILE"
   echo "error: the proxy did not start. Last log lines:" >&2
   tail -20 "$LOG" >&2
   exit 1
@@ -54,7 +101,20 @@ case "${1:-}" in
   logs)   exec tail -f "$LOG" ;;
 esac
 
-proxy_up || proxy_start
+validate_model
+ensure_key
+
+if proxy_up; then
+  if [ -f "$MODELFILE" ]; then
+    RUNNING_MODEL="$(tr -d '\r\n' <"$MODELFILE")"
+    if [ -n "$RUNNING_MODEL" ] && [ "$RUNNING_MODEL" != "$MODEL" ]; then
+      echo "error: proxy on $URL runs $RUNNING_MODEL, not $MODEL. Stop it first: claude-gemini stop" >&2
+      exit 1
+    fi
+  fi
+else
+  proxy_start
+fi
 
 # A real Anthropic key must not go to the proxy.
 unset ANTHROPIC_API_KEY
@@ -74,5 +134,7 @@ export CLAUDE_CODE_EFFORT_LEVEL="${CLAUDE_GEMINI_EFFORT:-high}"
 export DISABLE_PROMPT_CACHING=1
 # Context window of Gemini 4 Neon. This removes the "model isn't recognized" warning.
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-1000000}"
+# Google Gemini does not return Anthropic safeguard_results, so disable server-side auto-mode checks.
+export CLAUDE_CODE_AUTO_MODE_SERVER="${CLAUDE_CODE_AUTO_MODE_SERVER:-0}"
 
 exec claude "$@"

@@ -1,4 +1,5 @@
 # LiteLLM proxy config: Claude Code -> LiteLLM (/v1/messages) -> Google Gemini API
+# bin/claude-gemini replaces "gemini-4-neon" in a temporary copy when CLAUDE_GEMINI_MODEL is set.
 model_list:
   # Main model. Claude Code asks for this name.
   - model_name: gemini-4-neon

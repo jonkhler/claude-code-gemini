@@ -1,0 +1,19 @@
+# LiteLLM proxy config: Claude Code -> LiteLLM (/v1/messages) -> Google Gemini API
+model_list:
+  # Main model. Claude Code asks for this name.
+  - model_name: gemini-4-neon
+    litellm_params:
+      model: gemini/gemini-4-neon
+      api_key: os.environ/GEMINI_API_KEY
+  # Safety net: a request for a Claude model name also goes to Gemini.
+  - model_name: "claude-*"
+    litellm_params:
+      model: gemini/gemini-4-neon
+      api_key: os.environ/GEMINI_API_KEY
+
+litellm_settings:
+  # Remove request fields that Gemini does not support.
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

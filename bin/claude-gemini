@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start Claude Code with Gemini 4 Neon through a local LiteLLM proxy.
 #   claude-gemini [claude arguments]   start the proxy if necessary, then start Claude Code
+#   claude-gemini setup                guided install: tools, .env, key, link, proxy check
 #   claude-gemini status               show the proxy state
 #   claude-gemini stop                 stop the proxy
 #   claude-gemini logs                 follow the proxy log
@@ -49,6 +50,47 @@ ensure_key() {
   export LITELLM_MASTER_KEY
 }
 
+# Print the GEMINI_API_KEY value of .env. Read the key line only. Do not execute the file.
+read_env_key() {
+  [ -f "$ROOT/.env" ] || return 0
+  { grep -m1 -E '^ *(export +)?GEMINI_API_KEY=' "$ROOT/.env" || true; } | tr -d '\r' | sed -e 's/^[^=]*=//' -e 's/^["'\'']//' -e 's/["'\'']$//'
+}
+
+# Replace the GEMINI_API_KEY line of .env. The key never appears in a process argument.
+write_env_key() {
+  local tmp="$ROOT/.proxy.env.tmp"
+  (
+    umask 077
+    { grep -v -E '^ *(export +)?GEMINI_API_KEY=' "$ROOT/.env" || true; } >"$tmp"
+    printf 'GEMINI_API_KEY=%s\n' "$1" >>"$tmp"
+  )
+  mv "$tmp" "$ROOT/.env"
+  chmod 600 "$ROOT/.env"
+}
+
+ask_yes_no() {
+  local answer=""
+  printf '%s [y/N] ' "$1" >&2
+  read -r answer || echo >&2
+  case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# Send the proxy password to curl on stdin, so that it does not show in the process list.
+proxy_curl() {
+  printf 'header = "Authorization: Bearer %s"\n' "$LITELLM_MASTER_KEY" \
+    | curl -s -o /dev/null -w '%{http_code}' -K - "$@" || true
+}
+
+# True when the running proxy accepts the local password. Makes no Gemini call.
+proxy_auth_ok() { [ "$(proxy_curl --max-time 5 "$URL/v1/models")" = "200" ]; }
+
+# One real call to Gemini through the proxy. Google bills it.
+proxy_test_call() {
+  local body="{\"model\":\"$MODEL\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok.\"}]}"
+  [ "$(proxy_curl --max-time 60 -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+    -d "$body" "$URL/v1/messages")" = "200" ]
+}
+
 proxy_up() { curl -sf -o /dev/null --max-time 2 "$URL/health/liveliness"; }
 
 proxy_stop() {
@@ -70,9 +112,8 @@ build_config() {
 }
 
 proxy_start() {
-  [ -f "$ROOT/.env" ] || { echo "error: $ROOT/.env is missing. Copy .env.example to .env and set GEMINI_API_KEY." >&2; exit 1; }
-  # Read the key line only. Do not execute the file.
-  GEMINI_API_KEY="$({ grep -m1 -E '^ *(export +)?GEMINI_API_KEY=' "$ROOT/.env" || true; } | tr -d '\r' | sed -e 's/^[^=]*=//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+  [ -f "$ROOT/.env" ] || { echo "error: $ROOT/.env is missing. Run: claude-gemini setup" >&2; exit 1; }
+  GEMINI_API_KEY="$(read_env_key)"
   [ -n "$GEMINI_API_KEY" ] || { echo "error: GEMINI_API_KEY is empty in $ROOT/.env" >&2; exit 1; }
   export GEMINI_API_KEY
   command -v uvx >/dev/null || { echo "error: uvx is not installed. See https://docs.astral.sh/uv/" >&2; exit 1; }
@@ -95,7 +136,77 @@ proxy_start() {
   exit 1
 }
 
+cmd_setup() {
+  local missing=0 key="" tries bin_dir link
+  echo "[1/5] check the tools" >&2
+  command -v uvx >/dev/null || { echo "  uvx is missing. Install uv: https://docs.astral.sh/uv/" >&2; missing=1; }
+  command -v claude >/dev/null || { echo "  claude is missing. Install Claude Code: https://claude.com/claude-code" >&2; missing=1; }
+  command -v curl >/dev/null || { echo "  curl is missing." >&2; missing=1; }
+  [ "$missing" -eq 0 ] || { echo "error: install the missing tools, then run setup again." >&2; exit 1; }
+
+  echo "[2/5] create .env" >&2
+  if [ -f "$ROOT/.env" ]; then
+    echo "  .env exists. Setup keeps it." >&2
+  else
+    (umask 077; cp "$ROOT/.env.example" "$ROOT/.env")
+  fi
+  chmod 600 "$ROOT/.env"
+
+  echo "[3/5] set GEMINI_API_KEY" >&2
+  if [ -n "$(read_env_key)" ]; then
+    echo "  .env has a key. Setup keeps it. Edit .env to change it." >&2
+  else
+    echo "  Get a key at https://aistudio.google.com/apikey (the project needs billing)." >&2
+    for tries in 1 2 3; do
+      printf '  Paste the key (the input stays hidden): ' >&2
+      read -r -s key || true
+      echo >&2
+      key="$(printf '%s' "$key" | tr -d ' \t\r\n')"
+      [ -n "$key" ] && break
+      echo "  The input is empty." >&2
+    done
+    [ -n "$key" ] || { echo "error: no key. Run setup again." >&2; exit 1; }
+    write_env_key "$key"
+    echo "  Setup wrote the key to .env (mode 0600)." >&2
+  fi
+
+  echo "[4/5] link the script into the path" >&2
+  bin_dir="$HOME/.local/bin"
+  link="$bin_dir/claude-gemini"
+  if [ "$(realpath "$link" 2>/dev/null || true)" = "$ROOT/bin/claude-gemini" ]; then
+    echo "  $link exists." >&2
+  elif [ -e "$link" ] || [ -L "$link" ]; then
+    echo "  $link exists and is a different file. Setup does not change it." >&2
+  elif ask_yes_no "  Link the script to $link?"; then
+    mkdir -p "$bin_dir"
+    ln -s "$ROOT/bin/claude-gemini" "$link"
+    case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "  $bin_dir is not in PATH. Add it to your shell profile." >&2 ;; esac
+  else
+    echo "  Skipped. Manual command: ln -s \"$ROOT/bin/claude-gemini\" \"$link\"" >&2
+  fi
+
+  echo "[5/5] start the proxy and check the login" >&2
+  validate_model
+  ensure_key
+  proxy_up || proxy_start
+  if ! proxy_auth_ok; then
+    echo "error: the proxy on $URL rejects the local password. Run: claude-gemini stop. Then run setup again." >&2
+    exit 1
+  fi
+  echo "  The proxy accepts the local password." >&2
+  if ask_yes_no "  Send one real test call to $MODEL? Google bills it."; then
+    if proxy_test_call; then
+      echo "  The test call works." >&2
+    else
+      echo "error: the test call failed. See: claude-gemini logs" >&2
+      exit 1
+    fi
+  fi
+  echo "Setup is complete. Start with: claude-gemini" >&2
+}
+
 case "${1:-}" in
+  setup)  cmd_setup; exit 0 ;;
   status) if proxy_up; then echo "proxy is up on $URL"; else echo "proxy is down"; fi; exit 0 ;;
   stop)   proxy_stop; exit 0 ;;
   logs)   exec tail -f "$LOG" ;;

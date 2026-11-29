@@ -4,3 +4,4 @@
 .proxy.key
 .proxy.model
 .proxy.config.yaml
+.proxy.env.tmp

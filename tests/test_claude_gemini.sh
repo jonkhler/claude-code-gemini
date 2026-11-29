@@ -66,6 +66,7 @@ setup_sandbox() {
   mkdir -p "$TMP_DIR/repo/bin" "$TMP_DIR/fakebin"
   cp "$REPO_ROOT/bin/claude-gemini" "$TMP_DIR/repo/bin/claude-gemini"
   cp "$REPO_ROOT/litellm_config.yaml" "$TMP_DIR/repo/litellm_config.yaml"
+  cp "$REPO_ROOT/.env.example" "$TMP_DIR/repo/.env.example"
   chmod +x "$TMP_DIR/repo/bin/claude-gemini"
 
   cat >"$TMP_DIR/fakebin/claude" <<'EOF'
@@ -99,6 +100,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b'alive')
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('content-length', 0)))
+        open('${TMP_STATE_FILE}.post', 'w').write(self.headers.get('authorization', ''))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{}')
     def log_message(self, *args):
         pass
 socketserver.TCPServer.allow_reuse_address = True
@@ -234,6 +241,90 @@ if [ "$stop_out" = "proxy stopped" ] \
   pass "stop terminates proxy and removes runtime files"
 else
   fail "stop cleanup incomplete: $stop_out"
+fi
+
+# 10. Setup fails when a tool is missing
+setup_sandbox
+mkdir -p "$TMP_DIR/emptybin"
+err="$(PATH="$TMP_DIR/emptybin:/usr/bin:/bin" HOME="$TMP_DIR/home" "$TMP_DIR/repo/bin/claude-gemini" setup 2>&1 </dev/null || true)"
+if printf '%s' "$err" | grep -q "uvx is missing" && [ ! -f "$TMP_DIR/repo/.env" ]; then
+  pass "setup stops when uvx is missing"
+else
+  fail "setup missing tool output: $err"
+fi
+
+# 11. Setup: empty input then key, link yes, test call yes
+setup_sandbox
+rm -rf "$TMP_DIR/home"; mkdir -p "$TMP_DIR/home"
+PORT="$(pick_port)"
+STATE_FILE="$TMP_DIR/setup_state.txt"
+err="$(printf '\n  setup-key-456 \ny\ny\n' | PATH="$TMP_DIR/fakebin:$PATH" HOME="$TMP_DIR/home" \
+  TMP_STATE_FILE="$STATE_FILE" CLAUDE_GEMINI_PORT="$PORT" "$TMP_DIR/repo/bin/claude-gemini" setup 2>&1 || true)"
+env_mode="$(python3 -c "import os,stat; print(oct(stat.S_IMODE(os.stat('$TMP_DIR/repo/.env').st_mode)))")"
+if grep -q '^GEMINI_API_KEY=setup-key-456$' "$TMP_DIR/repo/.env" \
+  && [ "$(grep -c 'GEMINI_API_KEY=' "$TMP_DIR/repo/.env")" = "1" ] \
+  && [ "$env_mode" = "0o600" ] && [ ! -e "$TMP_DIR/repo/.proxy.env.tmp" ]; then
+  pass "setup writes the key to .env with mode 0600"
+else
+  fail "setup .env mismatch: mode=$env_mode out=$err"
+fi
+
+if printf '%s' "$err" | grep -q "setup-key-456"; then
+  fail "setup printed the key"
+else
+  pass "setup does not print the key"
+fi
+
+if [ "$(realpath "$TMP_DIR/home/.local/bin/claude-gemini")" = "$(realpath "$TMP_DIR/repo/bin/claude-gemini")" ]; then
+  pass "setup links the script after a yes"
+else
+  fail "setup link missing: $err"
+fi
+
+if grep -q '^GEMINI_API_KEY=setup-key-456$' "$STATE_FILE" \
+  && printf '%s' "$err" | grep -q "The proxy accepts the local password" \
+  && printf '%s' "$err" | grep -q "The test call works" \
+  && [ "$(cat "$STATE_FILE.post")" = "Bearer $(cat "$TMP_DIR/repo/.proxy.key")" ]; then
+  pass "setup starts the proxy, checks the login and sends the test call"
+else
+  fail "setup proxy check output: $err"
+fi
+
+# 12. Setup again: keeps the key, asks for no key, no test call on EOF
+rm -f "$STATE_FILE.post"
+err="$(PATH="$TMP_DIR/fakebin:$PATH" HOME="$TMP_DIR/home" CLAUDE_GEMINI_PORT="$PORT" \
+  "$TMP_DIR/repo/bin/claude-gemini" setup 2>&1 </dev/null || true)"
+if printf '%s' "$err" | grep -q "Setup keeps it. Edit .env" \
+  && printf '%s' "$err" | grep -q "Setup is complete" \
+  && grep -q '^GEMINI_API_KEY=setup-key-456$' "$TMP_DIR/repo/.env" && [ ! -f "$STATE_FILE.post" ]; then
+  pass "second setup keeps the key and sends no test call"
+else
+  fail "second setup output: $err"
+fi
+
+# 13. Setup reports a proxy that rejects the local password
+CLAUDE_GEMINI_PORT="$PORT" "$TMP_DIR/repo/bin/claude-gemini" stop >/dev/null
+PORT="$(pick_port)"
+python3 -c "
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path.startswith('/health') else 400)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', $PORT), H) as httpd:
+    httpd.serve_forever()
+" >/dev/null 2>&1 &
+BG_PIDS+=("$!")
+sleep 1
+err="$(PATH="$TMP_DIR/fakebin:$PATH" HOME="$TMP_DIR/home" CLAUDE_GEMINI_PORT="$PORT" \
+  "$TMP_DIR/repo/bin/claude-gemini" setup 2>&1 </dev/null || true)"
+if printf '%s' "$err" | grep -q "rejects the local password"; then
+  pass "setup reports a password mismatch"
+else
+  fail "password mismatch output: $err"
 fi
 
 echo "---"
